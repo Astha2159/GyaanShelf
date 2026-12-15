@@ -1,0 +1,1693 @@
+"""
+GyaanShelf - Book Reselling Platform
+Main Flask Application
+Author: GyaanShelf Team
+Date: 2026
+"""
+
+import os
+import re
+from datetime import datetime
+from functools import wraps
+from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+import pymysql
+from PIL import Image
+import io
+
+
+
+
+
+app = Flask(__name__)
+# use environment variables for configuration (render.com sets PORT, etc.)
+app.secret_key = os.environ.get('SECRET_KEY', 'your-secret-key-change-in-production')
+app.config['MYSQL_HOST'] = os.environ.get('MYSQL_HOST', 'localhost')
+app.config['MYSQL_USER'] = os.environ.get('MYSQL_USER', 'root')
+app.config['MYSQL_PASSWORD'] = os.environ.get('MYSQL_PASSWORD', 'astha123')
+app.config['MYSQL_DB'] = os.environ.get('MYSQL_DB', 'gyaanshelf')
+
+# Use absolute path for upload folder based on app root directory
+upload_folder = os.environ.get('UPLOAD_FOLDER', None)
+if upload_folder:
+    app.config['UPLOAD_FOLDER'] = upload_folder
+else:
+    app.config['UPLOAD_FOLDER'] = os.path.join(app.root_path, 'static', 'uploads')
+
+app.config['MAX_CONTENT_LENGTH'] = int(os.environ.get('MAX_CONTENT_LENGTH', 16 * 1024 * 1024))
+
+
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
+
+
+def log_db_tables():
+    """Log tables for debug / dev checks (based on test_db.py)"""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('SHOW TABLES')
+        tables = cursor.fetchall()
+        table_names = [list(row.values())[0] for row in tables]
+        app.logger.info('DB Tables: %s', table_names)
+        if 'messages' in table_names:
+            app.logger.info('Messages table exists')
+        else:
+            app.logger.warning('Messages table does not exist')
+        cursor.close()
+        conn.close()
+    except Exception as e:
+        app.logger.error('DB log tables error: %s', e)
+
+
+def ensure_messages_table():
+    """Ensure the messages table exists (based on check_db.py)"""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('SHOW TABLES')
+        tables = cursor.fetchall()
+        table_names = [list(row.values())[0] for row in tables]
+
+        if 'messages' not in table_names:
+            app.logger.warning('Messages table missing - creating...')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    sender_id INT NOT NULL,
+                    receiver_id INT NOT NULL,
+                    book_id INT,
+                    message TEXT NOT NULL,
+                    sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    is_read BOOLEAN DEFAULT FALSE,
+                    FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
+                    FOREIGN KEY (receiver_id) REFERENCES users(id) ON DELETE CASCADE,
+                    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+                    INDEX idx_sender_id (sender_id),
+                    INDEX idx_receiver_id (receiver_id),
+                    INDEX idx_book_id (book_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ''')
+            conn.commit()
+            app.logger.info('Messages table created')
+        else:
+            app.logger.info('Messages table already exists')
+
+        cursor.close()
+    except Exception as e:
+        app.logger.error('Error ensuring messages table: %s', e)
+    finally:
+        if conn:
+            conn.close()
+
+
+def startup_table_checks():
+    """Run DB check functions once at app startup."""
+    log_db_tables()
+    ensure_messages_table()
+
+
+def get_db_connection():
+    """Get database connection"""
+    return pymysql.connect(
+        host=app.config['MYSQL_HOST'],
+        user=app.config['MYSQL_USER'],
+        password=app.config['MYSQL_PASSWORD'],
+        database=app.config['MYSQL_DB'],
+        cursorclass=pymysql.cursors.DictCursor
+    )
+
+
+# Run startup DB checks
+with app.app_context():
+    startup_table_checks()
+
+
+@app.context_processor
+def inject_current_user():
+    """Make current_user available in all templates"""
+    user_id = session.get('user_id')
+    if user_id:
+        try:
+            user = get_user_data(user_id)
+            return {'current_user': user}
+        except:
+            return {'current_user': None}
+    return {'current_user': None}
+
+
+
+
+
+def allowed_file(filename):
+    """Check if file extension is allowed"""
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+def validate_email(email):
+    """Validate email format"""
+    pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+    return re.match(pattern, email) is not None
+
+def validate_phone(phone):
+    """Validate phone number (10 digits minimum)"""
+    phone = re.sub(r'\D', '', phone)
+    return len(phone) >= 10
+
+def validate_password(password):
+    """Validate password strength (minimum 8 chars with numbers)"""
+    return len(password) >= 8 and any(char.isdigit() for char in password)
+
+def login_required(f):
+    """Decorator to check if user is logged in"""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if 'user_id' not in session:
+            flash('Please login first!', 'warning')
+            return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated
+
+def admin_required(f):
+    """Decorator to check if user is admin"""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if 'user_id' not in session:
+            flash('Please login first!', 'warning')
+            return redirect(url_for('login'))
+        if not session.get('is_admin', False):
+            flash('Access denied! Admin only.', 'danger')
+            return redirect(url_for('dashboard'))
+        return f(*args, **kwargs)
+    return decorated
+
+def get_user_data(user_id):
+    """Get user data from database"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,))
+    user = cursor.fetchone()
+    cursor.close()
+    conn.close()
+    return user
+
+def save_book_image(file, book_id):
+    """Save and optimize book image"""
+    if file and allowed_file(file.filename):
+        try:
+            # Create upload directory if it doesn't exist
+            upload_folder = app.config['UPLOAD_FOLDER']
+            os.makedirs(upload_folder, exist_ok=True)
+
+            # Read file data into memory to ensure compatibility with PIL
+            file_data = file.read()
+            file.seek(0)  # Reset file pointer in case it's read again
+            
+            # Open and optimize image from memory
+            img = Image.open(io.BytesIO(file_data))
+            img.thumbnail((400, 600), Image.Resampling.LANCZOS)
+
+            # Create filename and save
+            filename = f'book_{book_id}_{datetime.now().timestamp()}.jpg'
+            filepath = os.path.join(upload_folder, filename)
+
+            img.save(filepath, 'JPEG', quality=85, optimize=True)
+            app.logger.info(f'Image saved to: {filepath}')
+            return filename
+        except Exception as e:
+            app.logger.error(f"Error saving image: {str(e)}")
+            print(f"Error saving image: {str(e)}")
+            return None
+    return None
+
+
+
+
+
+@app.route('/')
+def index():
+    """Home page"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM books WHERE status = "Available" ORDER BY created_at DESC LIMIT 8')
+    featured_books = cursor.fetchall()
+    cursor.close()
+    conn.close()
+
+    return render_template('index.html', featured_books=featured_books)
+
+@app.route('/browse')
+def browse_books():
+    """Browse all available books"""
+    page = request.args.get('page', 1, type=int)
+    category = request.args.get('category', '', type=str)
+    search = request.args.get('search', '', type=str)
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+
+    query = 'SELECT * FROM books WHERE status = "Available"'
+    params = []
+
+    if category:
+        query += ' AND category = %s'
+        params.append(category)
+
+    if search:
+        query += ' AND (title LIKE %s OR author LIKE %s OR description LIKE %s)'
+        search_param = f'%{search}%'
+        params.extend([search_param, search_param, search_param])
+
+
+    count_query = query.replace('SELECT *', 'SELECT COUNT(*) as count')
+    cursor.execute(count_query, params)
+    total = cursor.fetchone()['count']
+
+
+    items_per_page = 12
+    offset = (page - 1) * items_per_page
+    query += f' ORDER BY created_at DESC LIMIT {items_per_page} OFFSET {offset}'
+
+    cursor.execute(query, params)
+    books = cursor.fetchall()
+
+
+    cursor.execute('SELECT DISTINCT category FROM books ORDER BY category')
+    categories = cursor.fetchall()
+
+    cursor.close()
+    conn.close()
+
+    total_pages = (total + items_per_page - 1) // items_per_page
+
+    return render_template('browse.html',
+                         books=books,
+                         categories=categories,
+                         current_page=page,
+                         total_pages=total_pages,
+                         search=search,
+                         selected_category=category)
+
+@app.route('/book/<int:book_id>')
+def book_detail(book_id):
+    """View book details"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+
+    cursor.execute('''
+        SELECT b.*, u.full_name, u.location, u.id as seller_id
+        FROM books b
+        JOIN users u ON b.user_id = u.id
+        WHERE b.id = %s
+    ''', (book_id,))
+    book = cursor.fetchone()
+
+    if not book:
+        cursor.close()
+        conn.close()
+        flash('Book not found!', 'danger')
+        return redirect(url_for('browse_books'))
+
+
+    cursor.execute('UPDATE books SET views = views + 1 WHERE id = %s', (book_id,))
+    conn.commit()
+
+
+    cursor.execute('''
+        SELECT * FROM books
+        WHERE category = %s AND id != %s AND status = "Available"
+        LIMIT 4
+    ''', (book['category'], book_id))
+    similar_books = cursor.fetchall()
+
+    cursor.close()
+    conn.close()
+
+    return render_template('book_detail.html', book=book, similar_books=similar_books)
+
+
+
+
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    """User registration"""
+    if request.method == 'POST':
+
+        full_name = request.form.get('fullName', '').strip()
+        email = request.form.get('email', '').strip().lower()
+        phone = request.form.get('phone', '').strip()
+        location = request.form.get('location', '').strip()
+        password = request.form.get('password', '')
+        confirm_password = request.form.get('confirmPassword', '')
+
+
+        if not all([full_name, email, phone, location, password, confirm_password]):
+            flash('All fields are required!', 'danger')
+            return redirect(url_for('register'))
+
+        if not validate_email(email):
+            flash('Invalid email format!', 'danger')
+            return redirect(url_for('register'))
+
+        if not validate_phone(phone):
+            flash('Phone number must have at least 10 digits!', 'danger')
+            return redirect(url_for('register'))
+
+        if len(location) > 255:
+            flash('Location must be less than 255 characters!', 'danger')
+            return redirect(url_for('register'))
+
+        if not validate_password(password):
+            flash('Password must be at least 8 characters with at least one number!', 'danger')
+            return redirect(url_for('register'))
+
+        if password != confirm_password:
+            flash('Passwords do not match!', 'danger')
+            return redirect(url_for('register'))
+
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('SELECT * FROM users WHERE email = %s OR phone = %s', (email, phone))
+        existing_user = cursor.fetchone()
+
+        if existing_user:
+            cursor.close()
+            conn.close()
+            flash('Email or phone number already registered!', 'danger')
+            return redirect(url_for('register'))
+
+
+        password_hash = generate_password_hash(password)
+
+        try:
+            cursor.execute('''
+                INSERT INTO users (full_name, email, phone, password_hash, location)
+                VALUES (%s, %s, %s, %s, %s)
+            ''', (full_name, email, phone, password_hash, location))
+            conn.commit()
+
+            flash('Account created successfully! Please login.', 'success')
+            cursor.close()
+            conn.close()
+            return redirect(url_for('login'))
+
+        except Exception as e:
+            conn.rollback()
+            flash(f'Error creating account: {str(e)}', 'danger')
+            cursor.close()
+            conn.close()
+            return redirect(url_for('register'))
+
+    return render_template('register.html')
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    """User login"""
+    if request.method == 'POST':
+        email = request.form.get('email', '').strip().lower()
+        password = request.form.get('password', '')
+
+        if not email or not password:
+            flash('Email and password are required!', 'danger')
+            return redirect(url_for('login'))
+
+        # Check for admin credentials
+        if email == 'astha@gmail.com' and password == '142003':
+            session['user_id'] = 'admin_user'
+            session['full_name'] = 'Admin'
+            session['email'] = email
+            session['is_admin'] = True
+            flash('Welcome Admin!', 'success')
+            return redirect(url_for('admin_dashboard'))
+
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute('SELECT * FROM users WHERE email = %s AND is_active = TRUE', (email,))
+            user = cursor.fetchone()
+            cursor.close()
+            conn.close()
+
+            if user and check_password_hash(user['password_hash'], password):
+                session['user_id'] = user['id']
+                session['full_name'] = user['full_name']
+                session['email'] = user['email']
+                session['is_admin'] = False
+                flash(f'Welcome back, {user["full_name"]}!', 'success')
+                return redirect(url_for('dashboard'))
+            else:
+                flash('Invalid email or password!', 'danger')
+                return redirect(url_for('login'))
+        except Exception as e:
+            print(f"Login error: {e}")
+            flash('An error occurred during login. Please try again.', 'danger')
+            return redirect(url_for('login'))
+
+    return render_template('login.html')
+
+@app.route('/logout')
+@login_required
+def logout():
+    """User logout"""
+    session.clear()
+    flash('You have been logged out successfully!', 'success')
+    return redirect(url_for('index'))
+
+
+
+
+
+@app.route('/dashboard')
+@login_required
+def dashboard():
+    """User dashboard"""
+    user_id = session.get('user_id')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        user = get_user_data(user_id)
+
+        cursor.execute('''
+            SELECT * FROM books WHERE user_id = %s ORDER BY created_at DESC
+        ''', (user_id,))
+        user_books = cursor.fetchall()
+
+        cursor.execute('''
+            SELECT
+                COUNT(*) as total_books,
+                COALESCE(SUM(CASE WHEN status = "Available" THEN 1 ELSE 0 END), 0) as available_books,
+                COALESCE(SUM(CASE WHEN status = "Sold" THEN 1 ELSE 0 END), 0) as sold_books
+            FROM books WHERE user_id = %s
+        ''', (user_id,))
+        stats = cursor.fetchone()
+        
+        # Ensure stats is not None
+        if not stats:
+            stats = {'total_books': 0, 'available_books': 0, 'sold_books': 0}
+        
+        # Get pending sales (transactions where current user is the seller)
+        cursor.execute('''
+            SELECT 
+                t.id as transaction_id,
+                t.buyer_id,
+                t.seller_id,
+                t.book_id,
+                t.price_paid,
+                t.transaction_type,
+                t.status,
+                t.transaction_date,
+                t.completed_date,
+                t.notes,
+                b.title,
+                b.book_image,
+                u.full_name as buyer_name
+            FROM transactions t
+            JOIN books b ON t.book_id = b.id
+            JOIN users u ON t.buyer_id = u.id
+            WHERE t.seller_id = %s AND t.status = "Pending"
+            ORDER BY t.transaction_date DESC
+        ''', (user_id,))
+        pending_sales = cursor.fetchall()
+    except Exception as e:
+        print(f"Dashboard error: {e}")
+        user_books = []
+        stats = {'total_books': 0, 'available_books': 0, 'sold_books': 0}
+        pending_sales = []
+    finally:
+        cursor.close()
+        conn.close()
+
+    return render_template('dashboard.html', user=user, books=user_books, stats=stats, pending_sales=pending_sales)
+
+@app.route('/profile')
+@login_required
+def profile():
+    """User profile page"""
+    user_id = session.get('user_id')
+    try:
+        user = get_user_data(user_id)
+    except Exception as e:
+        print(f"Profile error: {e}")
+        user = None
+    return render_template('profile.html', user=user)
+
+@app.route('/profile/update', methods=['POST'])
+@login_required
+def update_profile():
+    """Update user profile"""
+    user_id = session.get('user_id')
+    full_name = request.form.get('full_name', '').strip()
+    location = request.form.get('location', '').strip()
+    bio = request.form.get('bio', '').strip()
+
+    if not full_name or not location:
+        flash('Name and location are required!', 'danger')
+        return redirect(url_for('profile'))
+
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            UPDATE users SET full_name = %s, location = %s, bio = %s
+            WHERE id = %s
+        ''', (full_name, location, bio, user_id))
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+
+        session['full_name'] = full_name
+
+        flash('Profile updated successfully!', 'success')
+    except Exception as e:
+        flash(f'Error updating profile: {str(e)}', 'danger')
+
+    return redirect(url_for('profile'))
+
+@app.route('/my-purchases')
+@login_required
+def my_purchases():
+    """View user's purchases"""
+    user_id = session.get('user_id')
+    
+    conn = None
+    cursor = None
+    
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Get all purchases with book details
+        cursor.execute('''
+            SELECT 
+                t.id as transaction_id,
+                t.transaction_date,
+                t.status,
+                t.price_paid,
+                b.id, b.user_id, b.title, b.author, b.isbn, b.category, 
+                b.description, b.price, b.condition, b.book_image, 
+                b.publication_year, b.pages, b.language, b.status as book_status,
+                b.views, b.created_at, b.updated_at,
+                u.full_name as seller_name, 
+                u.location as seller_location,
+                u.id as seller_id,
+                COALESCE(AVG(r.rating), 0) as avg_rating,
+                COUNT(CASE WHEN r.user_id = %s THEN 1 END) as user_reviewed
+            FROM transactions t
+            JOIN books b ON t.book_id = b.id
+            JOIN users u ON b.user_id = u.id
+            LEFT JOIN reviews r ON b.id = r.book_id
+            WHERE t.buyer_id = %s
+            GROUP BY t.id, b.id, u.id
+            ORDER BY t.transaction_date DESC
+        ''', (user_id, user_id))
+        
+        purchases = cursor.fetchall()
+        
+        return render_template('purchases.html', purchases=purchases)
+    
+    except Exception as e:
+        print(f"Error in my_purchases: {type(e).__name__}: {e}")
+        app.logger.error(f"Error in my_purchases: {type(e).__name__}: {e}")
+        flash(f'Error loading purchases: {str(e)}', 'danger')
+        return redirect(url_for('dashboard'))
+    
+    finally:
+        if cursor:
+            try:
+                cursor.close()
+            except:
+                pass
+        if conn:
+            try:
+                conn.close()
+            except:
+                pass
+
+
+
+
+
+@app.route('/sell', methods=['GET', 'POST'])
+@login_required
+def sell_book():
+    """Add a new book for sale"""
+    if request.method == 'POST':
+        user_id = session.get('user_id')
+
+
+        title = request.form.get('title', '').strip()
+        author = request.form.get('author', '').strip()
+        isbn = request.form.get('isbn', '').strip()
+        category = request.form.get('category', '').strip()
+        description = request.form.get('description', '').strip()
+        price = request.form.get('price', '0')
+        condition = request.form.get('condition', 'Good')
+        publication_year = request.form.get('publication_year', '')
+        pages = request.form.get('pages', '')
+        language = request.form.get('language', 'English')
+
+
+        if not all([title, author, category, price, condition]):
+            flash('Please fill in all required fields!', 'danger')
+            return redirect(url_for('sell_book'))
+
+        try:
+            price = float(price)
+            if price <= 0:
+                raise ValueError("Price must be greater than 0")
+        except ValueError:
+            flash('Invalid price!', 'danger')
+            return redirect(url_for('sell_book'))
+
+
+        book_image = None
+        if 'book_image' in request.files:
+            file = request.files['book_image']
+            if file and file.filename != '':
+                if not allowed_file(file.filename):
+                    flash('Invalid file type! Allowed: PNG, JPG, JPEG, GIF, WEBP', 'danger')
+                    return redirect(url_for('sell_book'))
+            else:
+                flash('Please upload a book cover image!', 'danger')
+                return redirect(url_for('sell_book'))
+        else:
+            flash('Please upload a book cover image!', 'danger')
+            return redirect(url_for('sell_book'))
+
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO books (user_id, title, author, isbn, category, description, price,
+                                 `condition`, publication_year, pages, language)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ''', (user_id, title, author, isbn, category, description, price, condition,
+                  publication_year if publication_year else None, pages if pages else None, language))
+            conn.commit()
+
+
+            book_id = cursor.lastrowid
+
+
+            if 'book_image' in request.files:
+                file = request.files['book_image']
+                if file and file.filename != '':
+                    filename = save_book_image(file, book_id)
+                    if filename:
+                        cursor.execute('UPDATE books SET book_image = %s WHERE id = %s',
+                                     (filename, book_id))
+                        conn.commit()
+
+            cursor.close()
+            conn.close()
+            flash('Book listed successfully!', 'success')
+            return redirect(url_for('dashboard'))
+
+        except Exception as e:
+            conn.rollback()
+            cursor.close()
+            conn.close()
+            flash(f'Error listing book: {str(e)}', 'danger')
+            return redirect(url_for('sell_book'))
+
+    return render_template('sell_book.html')
+
+@app.route('/book/<int:book_id>/edit', methods=['GET', 'POST'])
+@login_required
+def edit_book(book_id):
+    """Edit book listing"""
+    user_id = session.get('user_id')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+
+    cursor.execute('SELECT * FROM books WHERE id = %s AND user_id = %s', (book_id, user_id))
+    book = cursor.fetchone()
+    cursor.close()
+    conn.close()
+
+    if not book:
+        flash('Book not found!', 'danger')
+        return redirect(url_for('dashboard'))
+
+    if request.method == 'POST':
+        title = request.form.get('title', '').strip()
+        author = request.form.get('author', '').strip()
+        category = request.form.get('category', '').strip()
+        description = request.form.get('description', '').strip()
+        price = request.form.get('price', '0')
+        condition = request.form.get('condition', 'Good')
+        status = request.form.get('status', 'Available')
+
+        if not all([title, author, category, price, condition]):
+            flash('Please fill in all required fields!', 'danger')
+            return redirect(url_for('edit_book', book_id=book_id))
+
+        try:
+            price = float(price)
+            if price <= 0:
+                raise ValueError("Price must be greater than 0")
+        except ValueError:
+            flash('Invalid price!', 'danger')
+            return redirect(url_for('edit_book', book_id=book_id))
+
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            
+            # If trying to change status from Sold to Available/Active, validate transaction status
+            if book['status'] == 'Sold' and status != 'Sold':
+                cursor.execute('''
+                    SELECT * FROM transactions 
+                    WHERE book_id = %s AND status NOT IN ('Cancelled')
+                    LIMIT 1
+                ''', (book_id,))
+                active_transaction = cursor.fetchone()
+                if active_transaction:
+                    cursor.close()
+                    conn.close()
+                    flash('Cannot change book status: An active transaction exists for this book. Cancel the transaction first.', 'danger')
+                    return redirect(url_for('edit_book', book_id=book_id))
+            
+            cursor.execute('''
+                UPDATE books SET title = %s, author = %s, category = %s,
+                              description = %s, price = %s, `condition` = %s, status = %s
+                WHERE id = %s AND user_id = %s
+            ''', (title, author, category, description, price, condition, status, book_id, user_id))
+            conn.commit()
+
+            # Check if user wants to regenerate cover or upload new image
+            regenerate_cover = request.form.get('regenerate_cover', '') == 'on'
+            
+            if 'book_image' in request.files:
+                file = request.files['book_image']
+                if file and file.filename != '' and allowed_file(file.filename):
+                    # Delete old image if exists
+                    if book['book_image']:
+                        old_path = os.path.join(app.config['UPLOAD_FOLDER'], book['book_image'])
+                        if os.path.exists(old_path):
+                            os.remove(old_path)
+
+                    filename = save_book_image(file, book_id)
+                    if filename:
+                        cursor.execute('UPDATE books SET book_image = %s WHERE id = %s',
+                                     (filename, book_id))
+                        conn.commit()
+
+            cursor.close()
+            conn.close()
+            flash('Book updated successfully!', 'success')
+            return redirect(url_for('dashboard'))
+
+        except Exception as e:
+            conn.rollback()
+            cursor.close()
+            conn.close()
+            flash(f'Error updating book: {str(e)}', 'danger')
+            return redirect(url_for('edit_book', book_id=book_id))
+
+    return render_template('edit_book.html', book=book)
+
+@app.route('/book/<int:book_id>/buy', methods=['POST'])
+@login_required
+def buy_book(book_id):
+    """Handle book purchase"""
+    user_id = session.get('user_id')
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    # Get book details
+    cursor.execute('SELECT * FROM books WHERE id = %s AND status = "Available"', (book_id,))
+    book = cursor.fetchone()
+
+    if not book:
+        cursor.close()
+        conn.close()
+        flash('Book not found or not available!', 'danger')
+        return redirect(url_for('browse_books'))
+
+    if book['user_id'] == user_id:
+        cursor.close()
+        conn.close()
+        flash('You cannot buy your own book!', 'danger')
+        return redirect(url_for('book_detail', book_id=book_id))
+
+    try:
+        # Create transaction
+        cursor.execute('''
+            INSERT INTO transactions (buyer_id, seller_id, book_id, price_paid, status)
+            VALUES (%s, %s, %s, %s, 'Pending')
+        ''', (user_id, book['user_id'], book_id, book['price']))
+
+        # Update book status
+        cursor.execute('UPDATE books SET status = "Sold" WHERE id = %s', (book_id,))
+
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        flash('Purchase initiated! Contact the seller to complete the transaction.', 'success')
+        return redirect(url_for('conversation', other_user_id=book['user_id']))
+
+    except Exception as e:
+        conn.rollback()
+        flash(f'Error processing purchase: {str(e)}', 'danger')
+        return redirect(url_for('book_detail', book_id=book_id))
+
+@app.route('/book/<int:book_id>/delete', methods=['POST'])
+@login_required
+def delete_book(book_id):
+    """Delete book listing"""
+    user_id = session.get('user_id')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('SELECT book_image FROM books WHERE id = %s AND user_id = %s', (book_id, user_id))
+        book = cursor.fetchone()
+
+        if not book:
+            cursor.close()
+            conn.close()
+            flash('Book not found or unauthorized!', 'danger')
+            return redirect(url_for('dashboard'))
+
+        # Delete book image if exists
+        if book['book_image']:
+            image_path = os.path.join(app.config['UPLOAD_FOLDER'], book['book_image'])
+            if os.path.exists(image_path):
+                os.remove(image_path)
+
+        # Delete book from database
+        cursor.execute('DELETE FROM books WHERE id = %s AND user_id = %s', (book_id, user_id))
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        flash('Book deleted successfully!', 'success')
+    except Exception as e:
+        conn.rollback()
+        cursor.close()
+        conn.close()
+        flash(f'Error deleting book: {str(e)}', 'danger')
+
+    return redirect(url_for('dashboard'))
+
+# ===================== TRANSACTION MANAGEMENT ROUTES =====================
+
+@app.route('/transaction/<int:transaction_id>/approve', methods=['POST'])
+@login_required
+def approve_transaction(transaction_id):
+    """Seller approves a pending transaction"""
+    user_id = session.get('user_id')
+    
+    conn = None
+    cursor = None
+    
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Get transaction details
+        cursor.execute('''
+            SELECT t.*, b.id as book_id, b.user_id as book_owner_id
+            FROM transactions t
+            JOIN books b ON t.book_id = b.id
+            WHERE t.id = %s
+        ''', (transaction_id,))
+        
+        transaction = cursor.fetchone()
+        
+        if not transaction:
+            cursor.close()
+            conn.close()
+            flash('Transaction not found!', 'danger')
+            return redirect(url_for('dashboard'))
+        
+        # Only seller can approve
+        if transaction['book_owner_id'] != user_id:
+            cursor.close()
+            conn.close()
+            flash('Unauthorized! Only the seller can approve this transaction.', 'danger')
+            return redirect(url_for('dashboard'))
+        
+        # Can only approve pending transactions
+        if transaction['status'] != 'Pending':
+            cursor.close()
+            conn.close()
+            flash(f'Cannot approve transaction with status: {transaction["status"]}', 'warning')
+            return redirect(url_for('dashboard'))
+        
+        # Update transaction status to Confirmed
+        cursor.execute('''
+            UPDATE transactions SET status = "Confirmed"
+            WHERE id = %s
+        ''', (transaction_id,))
+        
+        conn.commit()
+        cursor.close()
+        conn.close()
+        
+        flash('Transaction approved successfully!', 'success')
+        return redirect(url_for('dashboard'))
+    
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        print(f"Error approving transaction: {e}")
+        flash(f'Error approving transaction: {str(e)}', 'danger')
+        return redirect(url_for('dashboard'))
+    
+    finally:
+        if cursor:
+            try:
+                cursor.close()
+            except:
+                pass
+        if conn:
+            try:
+                conn.close()
+            except:
+                pass
+
+@app.route('/transaction/<int:transaction_id>/complete', methods=['POST'])
+@login_required
+def complete_transaction(transaction_id):
+    """Seller marks transaction as completed"""
+    user_id = session.get('user_id')
+    
+    conn = None
+    cursor = None
+    
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Get transaction details
+        cursor.execute('''
+            SELECT t.*, b.id as book_id, b.user_id as book_owner_id
+            FROM transactions t
+            JOIN books b ON t.book_id = b.id
+            WHERE t.id = %s
+        ''', (transaction_id,))
+        
+        transaction = cursor.fetchone()
+        
+        if not transaction:
+            cursor.close()
+            conn.close()
+            flash('Transaction not found!', 'danger')
+            return redirect(url_for('dashboard'))
+        
+        # Only seller can complete
+        if transaction['book_owner_id'] != user_id:
+            cursor.close()
+            conn.close()
+            flash('Unauthorized! Only the seller can complete this transaction.', 'danger')
+            return redirect(url_for('dashboard'))
+        
+        # Update transaction status to Completed
+        cursor.execute('''
+            UPDATE transactions SET status = "Completed", completed_date = CURRENT_TIMESTAMP
+            WHERE id = %s
+        ''', (transaction_id,))
+
+        conn.commit()
+        cursor.close()
+        conn.close()
+        
+        flash('Transaction marked as completed!', 'success')
+        return redirect(url_for('dashboard'))
+    
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        print(f"Error completing transaction: {e}")
+        flash(f'Error completing transaction: {str(e)}', 'danger')
+        return redirect(url_for('dashboard'))
+    
+    finally:
+        if cursor:
+            try:
+                cursor.close()
+            except:
+                pass
+        if conn:
+            try:
+                conn.close()
+            except:
+                pass
+
+@app.route('/transaction/<int:transaction_id>/cancel', methods=['POST'])
+@login_required
+def cancel_transaction(transaction_id):
+    """Cancel a pending transaction (buyer or seller)"""
+    user_id = session.get('user_id')
+    
+    conn = None
+    cursor = None
+    
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Get transaction details
+        cursor.execute('''
+            SELECT t.*, b.id as book_id, b.user_id as book_owner_id
+            FROM transactions t
+            JOIN books b ON t.book_id = b.id
+            WHERE t.id = %s
+        ''', (transaction_id,))
+        
+        transaction = cursor.fetchone()
+        
+        if not transaction:
+            cursor.close()
+            conn.close()
+            flash('Transaction not found!', 'danger')
+            return redirect(url_for('dashboard'))
+        
+        # Only seller or buyer can cancel
+        if transaction['book_owner_id'] != user_id and transaction['buyer_id'] != user_id:
+            cursor.close()
+            conn.close()
+            flash('Unauthorized! Only the seller or buyer can cancel this transaction.', 'danger')
+            return redirect(url_for('dashboard'))
+        
+        # Can only cancel pending or confirmed transactions
+        if transaction['status'] not in ['Pending', 'Confirmed']:
+            cursor.close()
+            conn.close()
+            flash(f'Cannot cancel transaction with status: {transaction["status"]}', 'warning')
+            return redirect(url_for('dashboard'))
+        
+        # Update transaction status to Cancelled
+        cursor.execute('''
+            UPDATE transactions SET status = "Cancelled"
+            WHERE id = %s
+        ''', (transaction_id,))
+
+        conn.commit()
+        cursor.close()
+        conn.close()
+        
+        flash('Transaction cancelled successfully!', 'success')
+        
+        # Redirect based on where user came from (dashboard for sellers, purchases for buyers)
+        if transaction['book_owner_id'] == user_id:
+            return redirect(url_for('dashboard'))
+        else:
+            return redirect(url_for('my_purchases'))
+    
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        print(f"Error cancelling transaction: {e}")
+        flash(f'Error cancelling transaction: {str(e)}', 'danger')
+        return redirect(url_for('dashboard'))
+    
+    finally:
+        if cursor:
+            try:
+                cursor.close()
+            except:
+                pass
+        if conn:
+            try:
+                conn.close()
+            except:
+                pass
+
+
+
+
+
+
+@app.route('/wishlist')
+@login_required
+def wishlist():
+    """View user's wishlist"""
+    user_id = session.get('user_id')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    cursor.execute('''
+        SELECT b.* FROM books b
+        JOIN wishlist w ON b.id = w.book_id
+        WHERE w.user_id = %s AND b.status = "Available"
+        ORDER BY w.added_at DESC
+    ''', (user_id,))
+    wishlist_books = cursor.fetchall()
+    cursor.close()
+    conn.close()
+
+    return render_template('wishlist.html', books=wishlist_books)
+
+@app.route('/wishlist/add/<int:book_id>')
+@login_required
+def add_to_wishlist(book_id):
+    """Add book to wishlist"""
+    user_id = session.get('user_id')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('''
+            INSERT IGNORE INTO wishlist (user_id, book_id) VALUES (%s, %s)
+        ''', (user_id, book_id))
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return jsonify({'status': 'success', 'message': 'Added to wishlist'})
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)})
+
+@app.route('/wishlist/remove/<int:book_id>')
+@login_required
+def remove_from_wishlist(book_id):
+    """Remove book from wishlist"""
+    user_id = session.get('user_id')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('''
+            DELETE FROM wishlist WHERE user_id = %s AND book_id = %s
+        ''', (user_id, book_id))
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return jsonify({'status': 'success', 'message': 'Removed from wishlist'})
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)})
+
+
+
+
+
+@app.route('/messages')
+@login_required
+def messages():
+    """View user's messages"""
+    user_id = session.get('user_id')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        # Get conversations (unique sender/receiver pairs)
+        cursor.execute('''
+            SELECT DISTINCT
+                CASE WHEN m.sender_id = %s THEN m.receiver_id ELSE m.sender_id END as other_user_id,
+                u.full_name,
+                MAX(m.sent_at) as last_message_time,
+                SUM(CASE WHEN m.is_read = FALSE AND m.receiver_id = %s THEN 1 ELSE 0 END) as unread_count
+            FROM messages m
+            JOIN users u ON u.id = CASE WHEN m.sender_id = %s THEN m.receiver_id ELSE m.sender_id END
+            WHERE m.sender_id = %s OR m.receiver_id = %s
+            GROUP BY other_user_id, u.full_name
+            ORDER BY last_message_time DESC
+        ''', (user_id, user_id, user_id, user_id, user_id))
+        conversations = cursor.fetchall()
+    except Exception as e:
+        print(f"Database error: {e}")
+        conversations = []
+
+    cursor.close()
+    conn.close()
+
+    return render_template('messages.html', conversations=conversations)
+
+@app.route('/messages/<int:other_user_id>')
+@login_required
+def conversation(other_user_id):
+    """View conversation with a specific user"""
+    user_id = session.get('user_id')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        # Mark messages as read
+        cursor.execute('''
+            UPDATE messages SET is_read = TRUE
+            WHERE sender_id = %s AND receiver_id = %s
+        ''', (other_user_id, user_id))
+        conn.commit()
+
+        # Get messages
+        cursor.execute('''
+            SELECT m.*, u_sender.full_name as sender_name, u_receiver.full_name as receiver_name
+            FROM messages m
+            JOIN users u_sender ON m.sender_id = u_sender.id
+            JOIN users u_receiver ON m.receiver_id = u_receiver.id
+            WHERE (sender_id = %s AND receiver_id = %s) OR (sender_id = %s AND receiver_id = %s)
+            ORDER BY sent_at ASC
+        ''', (user_id, other_user_id, other_user_id, user_id))
+        messages_list = cursor.fetchall()
+
+        # Get other user info
+        cursor.execute('SELECT full_name FROM users WHERE id = %s', (other_user_id,))
+        other_user = cursor.fetchone()
+    except Exception as e:
+        print(f"Database error: {e}")
+        messages_list = []
+        other_user = {'full_name': 'Unknown User'}
+
+    cursor.close()
+    conn.close()
+
+    return render_template('conversation.html', messages=messages_list, other_user=other_user, other_user_id=other_user_id)
+
+@app.route('/send_message', methods=['POST'])
+@login_required
+def send_message():
+    """Send a message"""
+    user_id = session.get('user_id')
+    receiver_id = request.form.get('receiver_id', type=int)
+    book_id = request.form.get('book_id', type=int)
+    message_text = request.form.get('message', '').strip()
+
+    if not receiver_id or not message_text:
+        return jsonify({'status': 'error', 'message': 'Invalid data'})
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('''
+            INSERT INTO messages (sender_id, receiver_id, book_id, message)
+            VALUES (%s, %s, %s, %s)
+        ''', (user_id, receiver_id, book_id, message_text))
+        conn.commit()
+        cursor.close()
+        conn.close()
+        return jsonify({'status': 'success', 'message': 'Message sent'})
+    except Exception as e:
+        print(f"Database error: {e}")
+        return jsonify({'status': 'error', 'message': 'Failed to send message'})
+
+@app.route('/admin')
+@admin_required
+def admin_dashboard():
+    """Admin dashboard - view all buyers, sellers, and conversations"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        # Get all buyers (users who have made purchases)
+        cursor.execute('''
+            SELECT DISTINCT u.id, u.full_name, u.email, u.phone, u.location, u.created_at,
+                   COUNT(DISTINCT t.id) as purchases
+            FROM users u
+            LEFT JOIN transactions t ON u.id = t.buyer_id
+            WHERE u.id IN (SELECT DISTINCT buyer_id FROM transactions)
+            GROUP BY u.id, u.full_name, u.email, u.phone, u.location, u.created_at
+            ORDER BY u.created_at DESC
+        ''')
+        buyers = cursor.fetchall()
+
+        # Get all sellers (users who have listed books)
+        cursor.execute('''
+            SELECT DISTINCT u.id, u.full_name, u.email, u.phone, u.location, u.created_at,
+                   COUNT(DISTINCT b.id) as books_listed,
+                   COUNT(DISTINCT t.id) as books_sold
+            FROM users u
+            LEFT JOIN books b ON u.id = b.user_id
+            LEFT JOIN transactions t ON u.id = t.seller_id
+            WHERE u.id IN (SELECT DISTINCT user_id FROM books)
+            GROUP BY u.id, u.full_name, u.email, u.phone, u.location, u.created_at
+            ORDER BY u.created_at DESC
+        ''')
+        sellers = cursor.fetchall()
+
+        # Get all conversations
+        cursor.execute('''
+            SELECT m.id, u_sender.full_name as sender_name, u_sender.id as sender_id,
+                   u_receiver.full_name as receiver_name, u_receiver.id as receiver_id,
+                   m.message, m.sent_at, m.is_read,
+                   b.title as book_title
+            FROM messages m
+            JOIN users u_sender ON m.sender_id = u_sender.id
+            JOIN users u_receiver ON m.receiver_id = u_receiver.id
+            LEFT JOIN books b ON m.book_id = b.id
+            ORDER BY m.sent_at DESC
+        ''')
+        conversations = cursor.fetchall()
+
+        # Get total statistics
+        cursor.execute('SELECT COUNT(*) as total_users FROM users')
+        total_users = cursor.fetchone()['total_users']
+
+        cursor.execute('SELECT COUNT(*) as total_books FROM books')
+        total_books = cursor.fetchone()['total_books']
+
+        cursor.execute('SELECT COUNT(*) as total_transactions FROM transactions')
+        total_transactions = cursor.fetchone()['total_transactions']
+
+        cursor.execute('SELECT COUNT(*) as total_messages FROM messages')
+        total_messages = cursor.fetchone()['total_messages']
+
+        cursor.close()
+        conn.close()
+
+        return render_template('admin.html',
+                             buyers=buyers,
+                             sellers=sellers,
+                             conversations=conversations,
+                             stats={
+                                 'total_users': total_users,
+                                 'total_books': total_books,
+                                 'total_transactions': total_transactions,
+                                 'total_messages': total_messages,
+                                 'total_buyers': len(buyers),
+                                 'total_sellers': len(sellers)
+                             })
+
+    except Exception as e:
+        print(f"Admin dashboard error: {e}")
+        flash(f'Error loading admin dashboard: {str(e)}', 'danger')
+        return redirect(url_for('index'))
+
+@app.route('/admin/delete_message/<int:message_id>', methods=['POST'])
+@admin_required
+def delete_message(message_id):
+    """Delete an inappropriate message (admin only)"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        # Update message to show it was deleted by admin
+        cursor.execute('''
+            UPDATE messages SET message = '[Message deleted by admin]'
+            WHERE id = %s
+        ''', (message_id,))
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        flash('Message deleted successfully!', 'success')
+        return redirect(url_for('admin_dashboard'))
+    except Exception as e:
+        print(f"Error deleting message: {e}")
+        flash(f'Error deleting message: {str(e)}', 'danger')
+        return redirect(url_for('admin_dashboard'))
+
+
+# ===================== REVIEW SYSTEM ROUTES =====================
+
+@app.route('/book/<int:book_id>/can-review')
+@login_required
+def can_review_book(book_id):
+    """Check if current user can review this book (AJAX endpoint)"""
+    user_id = session.get('user_id')
+    
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    try:
+        # Check if user has purchased this book
+        cursor.execute('''
+            SELECT * FROM transactions
+            WHERE buyer_id = %s AND book_id = %s AND status != 'Cancelled'
+        ''', (user_id, book_id))
+        
+        purchase = cursor.fetchone()
+        
+        # Check if user already has a review
+        cursor.execute('''
+            SELECT id FROM reviews
+            WHERE user_id = %s AND book_id = %s
+        ''', (user_id, book_id))
+        
+        existing_review = cursor.fetchone()
+        
+        cursor.close()
+        conn.close()
+        
+        return jsonify({
+            'can_review': purchase is not None,
+            'has_reviewed': existing_review is not None,
+            'purchase_status': purchase['status'] if purchase else None
+        })
+    except Exception as e:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/book/<int:book_id>/reviews')
+def get_book_reviews(book_id):
+    """Get all reviews for a book (AJAX endpoint)"""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    try:
+        cursor.execute('''
+            SELECT r.*, u.full_name, u.profile_image
+            FROM reviews r
+            JOIN users u ON r.user_id = u.id
+            WHERE r.book_id = %s
+            ORDER BY r.created_at DESC
+        ''', (book_id,))
+        reviews = cursor.fetchall()
+        
+        # Get average rating
+        cursor.execute('''
+            SELECT AVG(rating) as avg_rating, COUNT(*) as total_reviews
+            FROM reviews
+            WHERE book_id = %s
+        ''', (book_id,))
+        stats = cursor.fetchone()
+        
+        cursor.close()
+        conn.close()
+        
+        # Format reviews - convert datetime to string
+        formatted_reviews = []
+        for review in reviews:
+            review_dict = dict(review)
+            if isinstance(review_dict.get('created_at'), datetime):
+                review_dict['created_at'] = review_dict['created_at'].strftime('%Y-%m-%d %H:%M:%S')
+            if isinstance(review_dict.get('updated_at'), datetime):
+                review_dict['updated_at'] = review_dict['updated_at'].strftime('%Y-%m-%d %H:%M:%S')
+            formatted_reviews.append(review_dict)
+        
+        # Format the response
+        avg_rating = float(stats['avg_rating']) if stats['avg_rating'] else 0
+        total_reviews = stats['total_reviews'] or 0
+        
+        return jsonify({
+            'reviews': formatted_reviews,
+            'avg_rating': avg_rating,
+            'total_reviews': total_reviews
+        })
+    except Exception as e:
+        cursor.close()
+        conn.close()
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/book/<int:book_id>/review/add', methods=['POST'])
+@login_required
+def add_review(book_id):
+    """Add a review for a book (AJAX endpoint)"""
+    user_id = session.get('user_id')
+    rating = request.form.get('rating', type=int)
+    review_text = request.form.get('review_text', '').strip()
+    
+    # Validate inputs
+    if not rating or rating < 1 or rating > 5:
+        return jsonify({'error': 'Rating must be between 1 and 5'}), 400
+    
+    if not review_text:
+        return jsonify({'error': 'Review text cannot be empty'}), 400
+    
+    if len(review_text) > 1000:
+        return jsonify({'error': 'Review text cannot exceed 1000 characters'}), 400
+    
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    try:
+        # Check if user has purchased this book
+        cursor.execute('''
+            SELECT * FROM transactions
+            WHERE buyer_id = %s AND book_id = %s AND status != 'Cancelled'
+        ''', (user_id, book_id))
+        
+        purchase = cursor.fetchone()
+        if not purchase:
+            cursor.close()
+            conn.close()
+            return jsonify({'error': 'You can only review books you have purchased'}), 403
+        
+        # Check if user already reviewed this book
+        cursor.execute('''
+            SELECT id FROM reviews
+            WHERE user_id = %s AND book_id = %s
+        ''', (user_id, book_id))
+        
+        existing_review = cursor.fetchone()
+        
+        if existing_review:
+            # Update existing review
+            cursor.execute('''
+                UPDATE reviews
+                SET rating = %s, review_text = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE user_id = %s AND book_id = %s
+            ''', (rating, review_text, user_id, book_id))
+        else:
+            # Create new review
+            cursor.execute('''
+                INSERT INTO reviews (user_id, book_id, rating, review_text)
+                VALUES (%s, %s, %s, %s)
+            ''', (user_id, book_id, rating, review_text))
+        
+        conn.commit()
+        
+        # Get updated user info for response
+        user = get_user_data(user_id)
+        
+        cursor.close()
+        conn.close()
+        
+        return jsonify({
+            'success': True,
+            'message': 'Review posted successfully!',
+            'review': {
+                'user_id': user_id,
+                'full_name': user['full_name'],
+                'profile_image': user['profile_image'],
+                'rating': rating,
+                'review_text': review_text,
+                'created_at': datetime.now().strftime('%B %d, %Y')
+            }
+        })
+    
+    except Exception as e:
+        conn.rollback()
+        cursor.close()
+        conn.close()
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/review/<int:review_id>/delete', methods=['POST'])
+@login_required
+def delete_review(review_id):
+    """Delete a review (AJAX endpoint)"""
+    user_id = session.get('user_id')
+    
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    
+    try:
+        # Check if review exists and belongs to current user
+        cursor.execute('''
+            SELECT * FROM reviews WHERE id = %s
+        ''', (review_id,))
+        
+        review = cursor.fetchone()
+        if not review:
+            cursor.close()
+            conn.close()
+            return jsonify({'error': 'Review not found'}), 404
+        
+        if review['user_id'] != user_id:
+            cursor.close()
+            conn.close()
+            return jsonify({'error': 'You can only delete your own review'}), 403
+        
+        # Delete the review
+        cursor.execute('DELETE FROM reviews WHERE id = %s', (review_id,))
+        conn.commit()
+        
+        cursor.close()
+        conn.close()
+        
+        return jsonify({'success': True, 'message': 'Review deleted successfully!'})
+    
+    except Exception as e:
+        conn.rollback()
+        cursor.close()
+        conn.close()
+        return jsonify({'error': str(e)}), 500
+
+
+@app.errorhandler(404)
+def not_found(error):
+    """Handle 404 errors"""
+    return render_template('404.html'), 404
+
+@app.errorhandler(500)
+def internal_error(error):
+    """Handle 500 errors"""
+    return render_template('500.html'), 500
+
+
+
+
+
+@app.context_processor
+def inject_user():
+    """Inject user data into all templates"""
+    user_id = session.get('user_id')
+    user = None
+    if user_id:
+        try:
+            user = get_user_data(user_id)
+        except Exception as e:
+            print(f"Error injecting user: {e}")
+            user = None
+    return dict(current_user=user)
+
+
+
+
+
+if __name__ == '__main__':
+    # ensure upload directory exists
+    os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+
+    # Ensure messages table exists
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('SHOW TABLES LIKE "messages"')
+        if not cursor.fetchone():
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    sender_id INT NOT NULL,
+                    receiver_id INT NOT NULL,
+                    book_id INT,
+                    message TEXT NOT NULL,
+                    sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    is_read BOOLEAN DEFAULT FALSE,
+                    FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
+                    FOREIGN KEY (receiver_id) REFERENCES users(id) ON DELETE CASCADE,
+                    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+                    INDEX idx_sender_id (sender_id),
+                    INDEX idx_receiver_id (receiver_id),
+                    INDEX idx_book_id (book_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ''')
+            conn.commit()
+        cursor.close()
+        conn.close()
+    except Exception as e:
+        print(f"Warning: Could not ensure messages table exists: {e}")
+
+    port = int(os.environ.get('PORT', 5000))
+    debug = os.environ.get('FLASK_DEBUG', 'true').lower() in ('1', 'true', 'yes')
+    app.run(debug=debug, host='0.0.0.0', port=port)
